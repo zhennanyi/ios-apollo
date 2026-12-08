@@ -17,7 +17,7 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
  {
  	int enabled = 1;
  	thread_t thread;
-@@ -995,7 +995,828 @@
+@@ -995,7 +995,905 @@
  		thread_deallocate(thread);
  	} else {
  		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
@@ -136,6 +136,8 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	unsigned sent, got, errors;
 +	int x[LT_MAX], y[LT_MAX];
 +	bool stale;                        /* lifted by timeout: ignore the chip until its next IRQ */
++	unsigned read_pts;                 /* bit-bang: points read in one go (0: header, then points) */
++	unsigned changes;                  /* reports that differ from the one before */
 +	unsigned dumps;                    /* raw reports printed (only when they change) */
 +	uint8_t last[21];                  /* the last raw report printed */
 +} lt;
@@ -157,12 +159,12 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +		/* latch first, then enable the output */
 +		touch_wr(lt.gpio, LT_GPIO_IO(pin),
 +		    (touch_rd(lt.gpio, LT_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
- 	}
++	}
 +	cfg &= ~0x3ffu;
 +	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
 +	touch_wr(lt.gpio, off, cfg);
- }
- 
++}
++
 +/* Vote wrapper1 + SE5 on; pick an XO/1 (19.2 MHz) source. Returns the CLK_SEL level or -1. */
 +static int
 +lt_clocks(void)
@@ -489,6 +491,23 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	return err;
 +}
 +
++/* One register write (bit-banged bus only). */
++static int
++lt_bb_wreg(uint8_t reg, uint8_t val)
++{
++	int err = lt_bb_start();
++	if (!err)
++		err = lt_bb_write((uint8_t)(LT_ADDR << 1));
++	if (!err)
++		err = lt_bb_write(reg);
++	if (!err)
++		err = lt_bb_write(val);
++	lt_bb_stop();
++	if (err == ETIMEDOUT || err == EBUSY)
++		lt_bb_recover();
++	return err;
++}
++
 +/* Register pointer write with STOP_STRETCH, then a repeated-START read. */
 +static int
 +lt_read(uint8_t reg, uint8_t *buf, unsigned len)
@@ -512,7 +531,7 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +		div = 1; hi = 3; lo = 9; cyc = 18;
 +	} else {
 +		khz = 400;
-+	}
+ 	}
 +	uint32_t fw = touch_rd(lt.se, LT_SE_FW);
 +	uint32_t tx = touch_rd(lt.se, LT_SE_HW_TX), rx = touch_rd(lt.se, LT_SE_HW_RX);
 +	printf("SWEET TOUCH lmi: se13 fw=%#x proto=%u (3=I2C) status=%#x tx=%#x rx=%#x ios=%#x m-clk=%#x clk-sel=%#x\n",
@@ -572,8 +591,8 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	}
 +	printf("SWEET TOUCH lmi: I2C %u kHz (div %u, scl %#x)\n", khz, div, touch_rd(lt.se, LT_SE_SCL));
 +	return true;
-+}
-+
+ }
+ 
 +static void
 +lt_report(uint32_t mask, const int *x, const int *y)
 +{
@@ -604,7 +623,10 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	uint32_t mask = 0, seen = 0;
 +	int err;
 +	memset(buf, 0xff, sizeof(buf));
-+	if (lt.bitbang) {
++	if (lt.bitbang && lt.read_pts) {
++		/* one transaction from register 0, as Linux reads it */
++		err = lt_read(0, buf, 3u + 6u * lt.read_pts);
++	} else if (lt.bitbang) {
 +		/* header first, then only the points it announces: far fewer slow bits */
 +		err = lt_read(0, buf, 3);
 +		unsigned want = buf[2] & 15u;
@@ -615,8 +637,12 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	}
 +	if (err)
 +		return err;
-+	if (dump && memcmp(buf, lt.last, sizeof(lt.last)) != 0) {
++	bool changed = memcmp(buf, lt.last, sizeof(lt.last)) != 0;
++	if (changed) {
 +		memcpy(lt.last, buf, sizeof(lt.last));
++		lt.changes++;
++	}
++	if (dump && changed) {
 +		lt.dumps++;
 +		printf("SWEET TOUCH lmi: raw @%u", lt_ms());
 +		for (unsigned i = 0; i < 21; ++i)
@@ -757,22 +783,60 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	/*
 +	 * boot 0187b: the chip's last frame can stay "contact" after the finger is gone, so iOS kept
 +	 * one finger down for good. The chip pulls gpio39 every frame while touched: with no edge and
-+	 * the line high for lmi_touch_lift_ms (default 60, 0 = off), the fingers are lifted, and the
++	 * the line high for lmi_touch_lift_ms (default 200;
++	 * 0 = off), the fingers are lifted, and the
 +	 * chip is not read again (its stale frame would put them back) until its next IRQ.
 +	 */
-+	unsigned lift_ms = 60, dump_max = 400;
++	/*
++	 * boot 0187c: while a finger slid, the report changed only every 100-200 ms and gpio39 stayed
++	 * quiet, as if the chip were scanning in its slow monitor mode. Knobs to find out (cmdline only):
++	 *   lmi_touch_read=N    read 3 + 6N bytes from register 0 in one go (default 2; 0 = header, then points)
++	 *   lmi_touch_active=1  write 0 to 0x86 (FocalTech ID_G_CTRL: no auto switch to monitor mode)
++	 *   lmi_touch_rate=R    write R to 0x88 (ID_G_PERIODACTIVE, report rate; 0 = leave)
++	 */
++	unsigned lift_ms = 200, dump_max = 400, keep_active = 0, rate = 0;
++	lt.read_pts = 2;
 +	(void)PE_parse_boot_argn("lmi_touch_lift_ms", &lift_ms, sizeof(lift_ms));
 +	(void)PE_parse_boot_argn("lmi_touch_dumps", &dump_max, sizeof(dump_max));
-+	printf("SWEET TOUCH lmi: lift after %u ms without IRQ; up to %u raw reports logged when they change\n",
-+	    lift_ms, dump_max);
++	(void)PE_parse_boot_argn("lmi_touch_read", &lt.read_pts, sizeof(lt.read_pts));
++	(void)PE_parse_boot_argn("lmi_touch_active", &keep_active, sizeof(keep_active));
++	(void)PE_parse_boot_argn("lmi_touch_rate", &rate, sizeof(rate));
++	if (lt.read_pts > LT_MAX)
++		lt.read_pts = 2;
++	static const uint8_t regs[] = { 0x86, 0x87, 0x88, 0x89, 0xa5, 0x8b, 0xa7 };
++	for (int pass = 0; pass < 2 && lt.bitbang; ++pass) {
++		printf("SWEET TOUCH lmi: regs %s:", pass ? "after" : "before");
++		for (unsigned i = 0; i < sizeof(regs); ++i) {
++			uint8_t v = 0;
++			int e = lt_read(regs[i], &v, 1);
++			if (e)
++				printf(" %02x=err%d", regs[i], e);
++			else
++				printf(" %02x=%02x", regs[i], v);
++		}
++		printf("\n");
++		if (pass || (!keep_active && !rate))
++			break;
++		if (keep_active)
++			printf("SWEET TOUCH lmi: 0x86 <- 0: err=%d\n", lt_bb_wreg(0x86, 0));
++		if (rate)
++			printf("SWEET TOUCH lmi: 0x88 <- %u: err=%d\n", rate, lt_bb_wreg(0x88, (uint8_t)rate));
++	}
++	printf("SWEET TOUCH lmi: lift after %u ms without IRQ; read %u points at once; up to %u raw reports logged\n",
++	    lift_ms, lt.read_pts, dump_max);
 +	unsigned looks = 0, edges = 0, reads = 0, idle = 0, lifts = 0, quiet_ms = 0, step_ms = poll_ms;
++	unsigned t_edges = 0, t_lows = 0, t_reads = 0, t_changes = 0, t_start = 0, t_n = 0;
 +	while (!lt.dead) {
++		uint32_t was_active = lt.active;
 +		bool edge = (touch_rd(lt.gpio, LT_GPIO_ISTS(LT_IRQ)) & 1u) != 0;
 +		if (edge) {
 +			touch_wr(lt.gpio, LT_GPIO_ISTS(LT_IRQ), 0);
 +			edges++;
++			t_edges++;
 +		}
 +		bool low = !(touch_rd(lt.gpio, LT_GPIO_IO(LT_IRQ)) & 1u);
++		if (low)
++			t_lows++;
 +		if (edge || low) {
 +			quiet_ms = 0;
 +			lt.stale = false;
@@ -800,7 +864,20 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +			} else {
 +				lt.errors = 0;
 +				reads++;
++				t_reads++;
 +			}
++		}
++		/* per touch: from the first finger down to the last one up */
++		if (!was_active && lt.active) {
++			t_start = lt_ms();
++			t_edges = edge ? 1 : 0;
++			t_lows = low ? 1 : 0;
++			t_reads = 1;
++			t_changes = lt.changes;
++		} else if (was_active && !lt.active && t_n < 200) {
++			t_n++;
++			printf("SWEET TOUCH lmi: touch %u: %u ms, %u edges, %u looks low, %u reads, %u changed\n",
++			    t_n, lt_ms() - t_start, t_edges, t_lows, t_reads, lt.changes - t_changes);
 +		}
 +		if (++looks == 30000u / poll_ms)
 +			printf("SWEET TOUCH lmi: first 30 s of reports: %u edges, %u good reads, %u timeout lifts\n",
