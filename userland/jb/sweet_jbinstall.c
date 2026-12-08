@@ -424,9 +424,26 @@ main(void)
 	}
 	/* one installer at a time (boot 105: two ran at once) */
 	int lock = open(DIR_IN "/lock", O_RDWR | O_CREAT, 0600);
-	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
-		say("another installer is running; leaving it to that one");
+	if (lock < 0) {
+		say("no lock file; stopping");
 		return 0;
+	}
+	if (flock(lock, LOCK_EX | LOCK_NB) != 0) {
+		/*
+		 * lmi: usermanagerd starts before configd, so its installer took the lock first, and launchd ended it with
+		 * usermanagerd's job mid-unpack (lmi boot-jb1): wait for that one instead of leaving, and go on when it is
+		 * gone (configd's installer stays for the whole boot). Every step is safe to start again.
+		 */
+		say("another installer is running; waiting for it to end");
+		if (flock(lock, LOCK_EX) != 0) {
+			say("could not wait for the lock (errno %d); stopping", errno);
+			return 0;
+		}
+		if (stat(DONE, &st) == 0 && stat("/var/jb/Applications/Sileo.app", &st) == 0) {
+			say("the other installer finished the job");
+			return 0;
+		}
+		say("the other installer ended before the job was done: going on here");
 	}
 	say("pid %d, uid %d: installing the jailbreak userland", getpid(), getuid());
 
