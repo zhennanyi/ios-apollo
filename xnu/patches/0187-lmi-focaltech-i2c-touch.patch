@@ -1,0 +1,625 @@
+lmi (Redmi K30 Pro / POCO F2 Pro): FocalTech touch over GENI I2C (QUP1 SE5 = se13 @ 0xa94000).
+Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
+
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -956,9 +956,9 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* ---------- public entry ---------- */
+-void
+-sweet_touch_init(void)
++/* ---------- apollo entry (sweet_touch_init() picks it unless lmi_touch=1) ---------- */
++static void
++apollo_touch_init(void)
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
+@@ -995,7 +995,585 @@
+ 		thread_deallocate(thread);
+ 	} else {
+ 		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++}
++
++/*
++ * ======== lmi (Redmi K30 Pro / POCO F2 Pro, SM8250): FocalTech over GENI I2C (xnu 0187) ========
++ *
++ * Chosen with boot-arg lmi_touch=1; everything above stays apollo's NT36675 SPI driver.
++ * The I2C engine, report parser and FIFO handling are sweet's verified FocalTech path
++ * (xnu 0060/0062/0063), moved to the lmi bus, pins, clocks and supply:
++ *
++ *   lmi live DT /soc/i2c@a94000 (qcom,i2c-geni, QUP1 SE5 = qupv3_se13), focaltech@38
++ *   "focaltech,focal": reset-gpio TLMM 38 (active low), irq-gpio TLMM 39 (falling, 0x2002),
++ *   vdd-gpio TLMM 72, avdd-supply PM8150A L1 (RPMh "ldoc1", fixed 1.8 V), display-coords
++ *   1080 x 2400, max-touch-number 10. SE13 I2C pins gpio36/37, function qup13 (= 1).
++ *   Linux pinctrl-sm8250.c: gpio36..39 and 72 are in the SOUTH tile (TLMM + 0x400000).
++ *   Linux gcc-sm8250.c, all voted in 0x52008: wrap1 core 2x 0x23140 bit 18, core 0x23138
++ *   bit 19, wrap_1 m-ahb 0x18004 bit 20, s-ahb 0x18008 bit 21, wrap1 s5 0x185fc bit 27;
++ *   wrap1 s5 RCG 0x18600.
++ *
++ * Power: first the IC is asked as it is (ABL may leave it powered); only without an ACK
++ * are the rails turned on (vdd gpio high, ldoc1 1.8 V vote) and the reset pulsed.
++ * lmi_touch_power=0 never touches the rails, =2 always does. The IC keeps its firmware
++ * in flash (DT lockdown-info-addr): nothing is downloaded. lmi_touch_khz=100|400|1000.
++ */
++#define LT_SE_PA        0x00a94000u
++#define LT_GCC_PA       0x00100000u
++#define LT_GCC_SIZE     0x60000
++#define LT_SOUTH_PA     0x0f500000u
++#define LT_SOUTH_SIZE   0x4c000            /* gpio0..75 of the SOUTH tile, 16 KiB pages */
++#define LT_GCC_VOTE     0x52008u
++#define LT_GCC_MASK     ((1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 27))
++#define LT_RCG          0x18600u
++#define LT_SDA          36
++#define LT_SCL          37
++#define LT_RST          38
++#define LT_IRQ          39
++#define LT_VDD          72
++#define LT_ADDR         0x38
++#define LT_MAX          10u
++#define LT_W            1080u
++#define LT_H            2400u
++
++#define LT_GPIO_CFG(n)  ((uint32_t)(n) * 0x1000u)
++#define LT_GPIO_IO(n)   (LT_GPIO_CFG(n) + 4u)
++#define LT_GPIO_ICFG(n) (LT_GPIO_CFG(n) + 8u)
++#define LT_GPIO_ISTS(n) (LT_GPIO_CFG(n) + 0xcu)
++/* raw status on, enable off, detection 2 = falling, polarity 0, target 3 (Linux msm_gpio_irq_set_type) */
++#define LT_INTR_FALLING_LATCHED ((3u << 5) | (1u << 4) | (2u << 2))
++
++/* GENI I2C (sweet 0060/0063, Linux i2c-qcom-geni) */
++#define LT_SE_FORCE     0x020u
++#define LT_SE_OUTCTL    0x024u
++#define LT_SE_CGC       0x028u
++#define LT_SE_STATUS    0x040u
++#define LT_SE_MCLK      0x048u
++#define LT_SE_FW_LOAD   0x064u
++#define LT_SE_FW        0x068u
++#define LT_SE_CLK_SEL   0x07cu
++#define LT_SE_GRAN      0x254u
++#define LT_SE_DMA       0x258u
++#define LT_SE_TXPK0     0x260u
++#define LT_SE_TXPK1     0x264u
++#define LT_SE_TX_LEN    0x26cu
++#define LT_SE_RX_LEN    0x270u
++#define LT_SE_SCL       0x278u
++#define LT_SE_RXPK0     0x284u
++#define LT_SE_RXPK1     0x288u
++#define LT_SE_CMD       0x600u
++#define LT_SE_CTRL      0x604u
++#define LT_SE_IRQ       0x610u
++#define LT_SE_IRQ_EN    0x614u
++#define LT_SE_IRQ_CLR   0x618u
++#define LT_SE_S_IRQ_EN  0x644u
++#define LT_SE_S_IRQ_CLR 0x648u
++#define LT_SE_TX        0x700u
++#define LT_SE_RX        0x780u
++#define LT_SE_TX_COUNT  0x800u
++#define LT_SE_RX_COUNT  0x804u
++#define LT_SE_TX_WM     0x80cu
++#define LT_SE_RX_WM     0x810u
++#define LT_SE_RFR_WM    0x814u
++#define LT_SE_IOS       0x908u
++#define LT_SE_GSI_EV    0xe18u
++#define LT_SE_IRQ_ROUTE 0xe1cu
++#define LT_SE_HW_TX     0xe24u
++#define LT_SE_HW_RX     0xe28u
++#define LT_SE_DMA_GEN   0xe30u
++#define LT_RX_WM_IRQ    (1u << 26)
++#define LT_RX_LAST      (1u << 27)
++#define LT_TX_WM_IRQ    (1u << 30)
++#define LT_DONE         (1u << 0)
++#define LT_NACK         (1u << 10)
++#define LT_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | \
++                         (1u << 13) | (3u << 24) | (3u << 28))
++#define LT_EVENTS       (LT_DONE | LT_ERRORS | LT_RX_WM_IRQ | LT_RX_LAST | LT_TX_WM_IRQ)
++#define LT_PACK0        0x0007f8feu
++#define LT_PACK1        0x000ffefeu
++
++extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++
++static struct {
++	vm_offset_t se, gcc, gpio;
++	bool started, dead, probing, powered;
++	int clk_sel;
++	uint32_t irq_status, irq_last, active;
++	unsigned sent, got, errors;
++	int x[LT_MAX], y[LT_MAX];
++} lt;
++
++static void
++lt_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	uint32_t off = LT_GPIO_CFG(pin);
++	uint32_t cfg = touch_rd(lt.gpio, off);
++	if (out) {
++		/* latch first, then enable the output */
++		touch_wr(lt.gpio, LT_GPIO_IO(pin),
++		    (touch_rd(lt.gpio, LT_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	touch_wr(lt.gpio, off, cfg);
++}
++
++/* Vote wrapper1 + SE5 on; pick an XO/1 (19.2 MHz) source. Returns the CLK_SEL level or -1. */
++static int
++lt_clocks(void)
++{
++	static const uint32_t branches[] = {0x18004, 0x18008, 0x23138, 0x23140, 0x185fc};
++	int level = -1;
++
++	touch_wr(lt.gcc, LT_GCC_VOTE, touch_rd(lt.gcc, LT_GCC_VOTE) | LT_GCC_MASK);
++	uint32_t dfs = touch_rd(lt.gcc, LT_RCG + 0x14u);
++	uint32_t cfg = touch_rd(lt.gcc, LT_RCG + 4u);
++	printf("SWEET TOUCH lmi: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
++	    touch_rd(lt.gcc, LT_GCC_VOTE), touch_rd(lt.gcc, LT_RCG), cfg, dfs);
++	if (dfs & 1u) {
++		for (unsigned l = 0; l < 8; ++l) {
++			uint32_t lv = touch_rd(lt.gcc, LT_RCG + 0x1cu + 4u * l);
++			printf("SWEET TOUCH lmi: dfs level %u cfg=%#x\n", l, lv);
++			if (level < 0 && (lv & 0x371fu) == 1u)
++				level = (int)l;
++		}
++		if (level < 0) {
++			printf("SWEET TOUCH lmi: no XO/1 DFS level; SE5 clock left alone\n");
++			return -1;
++		}
++	} else {
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;      /* XO, divider 1, no M/N */
++		touch_wr(lt.gcc, LT_RCG + 4u, cfg);
++		touch_wr(lt.gcc, LT_RCG, touch_rd(lt.gcc, LT_RCG) | 1u);
++		if (!touch_wait_clear(lt.gcc, LT_RCG, 1u)) {
++			printf("SWEET TOUCH lmi: RCG update timeout\n");
++			return -1;
++		}
++		level = 0;
++	}
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		uint32_t cbcr = touch_rd(lt.gcc, branches[i]);
++		if (cbcr & 2u) {        /* hardware-gated: CLK_OFF may read 1 while idle (apollo boot 7) */
++			printf("SWEET TOUCH lmi: GCC branch %#x hw-gated (%#x)\n", branches[i], cbcr);
++			continue;
++		}
++		if (!touch_wait_clear(lt.gcc, branches[i], 1u << 31)) {
++			printf("SWEET TOUCH lmi: GCC branch %#x still off (%#x)\n", branches[i],
++			    touch_rd(lt.gcc, branches[i]));
++			return -1;
++		}
++	}
++	printf("SWEET TOUCH lmi: SE5 clocks on, clk-sel %d\n", level);
++	return level;
++}
++
++static void
++lt_abort(void)
++{
++	touch_wr(lt.se, LT_SE_CTRL, 2);
++	bool done = false;
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (touch_rd(lt.se, LT_SE_IRQ) & (1u << 5)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done || !touch_wait_clear(lt.se, LT_SE_STATUS, 1u)) {
++		lt.dead = true;
++		printf("SWEET TOUCH lmi: abort failed status=%#x irq=%#x; stopping\n",
++		    touch_rd(lt.se, LT_SE_STATUS), touch_rd(lt.se, LT_SE_IRQ));
++	}
++	for (unsigned i = 0; i < 64 && (touch_rd(lt.se, LT_SE_RX_COUNT) & 0x1ffffffu); ++i)
++		(void)touch_rd(lt.se, LT_SE_RX);
++	touch_wr(lt.se, LT_SE_IRQ_CLR, 0xffffffffu);
++	if (touch_rd(lt.se, LT_SE_TX_COUNT) & 0xfffffffu) {
++		lt.dead = true;
++		printf("SWEET TOUCH lmi: TX FIFO not empty after abort; stopping\n");
++	}
++}
++
++static uint32_t
++lt_irq(void)
++{
++	lt.irq_last = touch_rd(lt.se, LT_SE_IRQ);
++	lt.irq_status |= lt.irq_last;
++	return lt.irq_last;
++}
++
++/* One FIFO message (sweet's touch_msg_run): TX at most 3 bytes, RX at most 90. */
++static int
++lt_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
++{
++	if (lt.dead || nt > 3 || nr > 90 || (nt && nr) || (!nt && !nr))
++		return EIO;
++	if (!touch_wait_clear(lt.se, LT_SE_STATUS, 1u)) {
++		lt.dead = true;
++		return EBUSY;
++	}
++	touch_wr(lt.se, LT_SE_IRQ_CLR, 0xffffffffu);
++	touch_wr(lt.se, LT_SE_TX_WM, nt ? 1u : 0u);
++	touch_wr(lt.se, nr ? LT_SE_RX_LEN : LT_SE_TX_LEN, nr ? nr : nt);
++	touch_wr(lt.se, LT_SE_CMD, ((nr ? 2u : 1u) << 27) | ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
++	int err = ETIMEDOUT;
++	for (unsigned i = 0; i < 20000; ++i) {
++		uint32_t irq = lt_irq();
++		if (irq & LT_ERRORS) {
++			err = (irq & LT_NACK) ? ENXIO : EIO;
++			for (unsigned j = 0; j < 5000 && !(irq & LT_DONE); ++j) {
++				delay(1);
++				irq = lt_irq();
++			}
++			if ((irq & LT_DONE) && !(touch_rd(lt.se, LT_SE_STATUS) & 1u) &&
++			    !(touch_rd(lt.se, LT_SE_TX_COUNT) & 0xfffffffu) &&
++			    !(touch_rd(lt.se, LT_SE_RX_COUNT) & 0x1ffffffu)) {
++				touch_wr(lt.se, LT_SE_IRQ_CLR, irq);
++				return err;
++			}
++			break;
++		}
++		if (nt && !lt.sent && (irq & LT_TX_WM_IRQ)) {
++			uint32_t word = 0;
++			for (unsigned j = 0; j < nt; ++j)
++				word |= (uint32_t)tx[j] << (8u * j);
++			touch_wr(lt.se, LT_SE_TX, word);
++			lt.sent = nt;
++			touch_wr(lt.se, LT_SE_TX_WM, 0);
++		}
++		uint32_t count = touch_rd(lt.se, LT_SE_RX_COUNT) & 0x1ffffffu;
++		if (count > 64 || count > (nr - lt.got + 3u) / 4u) {
++			err = EIO;
++			break;
++		}
++		while (count--) {
++			uint32_t word = touch_rd(lt.se, LT_SE_RX);
++			for (unsigned j = 0; j < 4 && lt.got < nr; ++j)
++				rx[lt.got++] = (uint8_t)(word >> (8u * j));
++		}
++		if (irq & LT_DONE) {
++			irq = lt_irq();
++			if (irq & LT_ERRORS)
++				continue;
++			touch_wr(lt.se, LT_SE_IRQ_CLR, irq);
++			if (lt.got == nr && lt.sent == nt)
++				return 0;
++			err = EIO;
++			break;
++		}
++		touch_wr(lt.se, LT_SE_IRQ_CLR, irq & (LT_RX_WM_IRQ | LT_RX_LAST | LT_TX_WM_IRQ));
++		delay(1);
++	}
++	lt_abort();
++	return err;
++}
++
++static int
++lt_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
++{
++	lt.irq_status = lt.irq_last = 0;
++	lt.sent = lt.got = 0;
++	int err = lt_msg_run(addr, tx, nt, rx, nr, stretch);
++	if (lt.probing) {
++		printf("SWEET TOUCH lmi: xfer addr=%#x %s len=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
++		    addr, nr ? "read" : "write", nr ? nr : nt, err, lt.irq_last, lt.irq_status,
++		    lt.sent, lt.got, touch_rd(lt.se, LT_SE_STATUS));
++	}
++	return err;
++}
++
++/* Register pointer write with STOP_STRETCH, then a repeated-START read. */
++static int
++lt_read(uint8_t reg, uint8_t *buf, unsigned len)
++{
++	int err = lt_msg(LT_ADDR, &reg, 1, NULL, 0, true);
++	if (err)
++		return err;
++	return lt_msg(LT_ADDR, NULL, 0, buf, len, false);
++}
++
++static bool
++lt_se_init(unsigned khz)
++{
++	/* Linux geni_i2c_clk_map, 19.2 MHz source: {div, t_high, t_low, t_cycle} */
++	unsigned div = 2, hi = 5, lo = 12, cyc = 24;              /* 400 kHz */
++	if (khz == 100) {
++		div = 7; hi = 10; lo = 11; cyc = 26;
++	} else if (khz == 1000) {
++		div = 1; hi = 3; lo = 9; cyc = 18;
++	} else {
++		khz = 400;
+ 	}
++	uint32_t fw = touch_rd(lt.se, LT_SE_FW);
++	uint32_t tx = touch_rd(lt.se, LT_SE_HW_TX), rx = touch_rd(lt.se, LT_SE_HW_RX);
++	printf("SWEET TOUCH lmi: se13 fw=%#x proto=%u (3=I2C) status=%#x tx=%#x rx=%#x ios=%#x m-clk=%#x clk-sel=%#x\n",
++	    fw, (fw >> 8) & 0xffu, touch_rd(lt.se, LT_SE_STATUS), tx, rx,
++	    touch_rd(lt.se, LT_SE_IOS), touch_rd(lt.se, LT_SE_MCLK), touch_rd(lt.se, LT_SE_CLK_SEL));
++	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(lt.se, LT_SE_FW_LOAD) & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
++	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
++		printf("SWEET TOUCH lmi: need firmware-loaded I2C on SE13 with 32-bit FIFOs; stopping\n");
++		return false;
++	}
++	if (touch_rd(lt.se, LT_SE_STATUS) & 0x1001u) {
++		printf("SWEET TOUCH lmi: SE13 busy; stopping\n");
++		return false;
++	}
++	touch_wr(lt.se, LT_SE_GSI_EV, 0);
++	touch_wr(lt.se, LT_SE_IRQ_ROUTE, 0);
++	touch_wr(lt.se, LT_SE_S_IRQ_EN, 0);
++	touch_wr(lt.se, LT_SE_IRQ_CLR, 0xffffffffu);
++	touch_wr(lt.se, LT_SE_S_IRQ_CLR, 0xffffffffu);
++	touch_wr(lt.se, LT_SE_DMA, 0);
++	touch_wr(lt.se, LT_SE_CGC, touch_rd(lt.se, LT_SE_CGC) | 0x7fu);
++	touch_wr(lt.se, LT_SE_DMA_GEN, touch_rd(lt.se, LT_SE_DMA_GEN) | 0x0fu);
++	touch_wr(lt.se, LT_SE_OUTCTL, 0x7f);
++	touch_wr(lt.se, LT_SE_FORCE, 1);
++	touch_wr(lt.se, LT_SE_CLK_SEL, (uint32_t)lt.clk_sel);
++	touch_wr(lt.se, LT_SE_MCLK, (div << 4) | 1u);
++	touch_wr(lt.se, LT_SE_SCL, (hi << 20) | (lo << 10) | cyc);
++	touch_wr(lt.se, LT_SE_GRAN, 0);
++	touch_wr(lt.se, LT_SE_TXPK0, LT_PACK0);
++	touch_wr(lt.se, LT_SE_TXPK1, LT_PACK1);
++	touch_wr(lt.se, LT_SE_RXPK0, LT_PACK0);
++	touch_wr(lt.se, LT_SE_RXPK1, LT_PACK1);
++	touch_wr(lt.se, LT_SE_TX_WM, 0);
++	touch_wr(lt.se, LT_SE_RX_WM, 0);
++	touch_wr(lt.se, LT_SE_RFR_WM, ((rx >> 16) & 0x3fu) - 1u);
++	touch_wr(lt.se, LT_SE_IRQ_EN, LT_EVENTS);
++	if (touch_rd(lt.se, LT_SE_TXPK0) != LT_PACK0 || touch_rd(lt.se, LT_SE_TXPK1) != LT_PACK1 ||
++	    touch_rd(lt.se, LT_SE_RXPK0) != LT_PACK0 || touch_rd(lt.se, LT_SE_RXPK1) != LT_PACK1) {
++		printf("SWEET TOUCH lmi: packing readback mismatch; stopping\n");
++		return false;
++	}
++	if ((touch_rd(lt.se, LT_SE_TX_COUNT) & 0xfffffffu) ||
++	    (touch_rd(lt.se, LT_SE_RX_COUNT) & 0x1ffffffu)) {
++		printf("SWEET TOUCH lmi: inherited FIFO data; stopping\n");
++		return false;
++	}
++	printf("SWEET TOUCH lmi: I2C %u kHz (div %u, scl %#x)\n", khz, div, touch_rd(lt.se, LT_SE_SCL));
++	return true;
+ }
+ 
++static void
++lt_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned id = 0; id < LT_MAX; ++id) {
++		uint32_t bit = 1u << id;
++		if (mask & bit) {
++			if (!(lt.active & bit) || x[id] != lt.x[id] || y[id] != lt.y[id])
++				sweet_hid_touch((int)id, 1, x[id], y[id]);
++			lt.x[id] = x[id];
++			lt.y[id] = y[id];
++		} else if (lt.active & bit) {
++			sweet_hid_touch((int)id, 0, lt.x[id], lt.y[id]);
++		}
++	}
++	lt.active = mask;
++}
++
++/*
++ * FocalTech report from register 0 (sweet's touch_focaltech): [0] device mode, [2] points,
++ * then 6 bytes a point from [3]: event << 6 | x[11:8], x[7:0], id << 4 | y[11:8], y[7:0].
++ * Event 0 down, 1 up, 2 contact; id 15 ends the list.
++ */
++static int
++lt_focaltech(bool dump)
++{
++	uint8_t buf[63];
++	int x[LT_MAX] = {0}, y[LT_MAX] = {0};
++	uint32_t mask = 0, seen = 0;
++	int err = lt_read(0, buf, sizeof(buf));
++	if (err)
++		return err;
++	if (dump) {
++		printf("SWEET TOUCH lmi: raw");
++		for (unsigned i = 0; i < 21; ++i)
++			printf(" %02x", buf[i]);
++		printf("\n");
++	}
++	unsigned n = buf[2] & 15u;
++	if ((buf[0] & 0x70u) || n > LT_MAX)
++		return EIO;
++	for (unsigned i = 0; i < LT_MAX; ++i) {
++		const uint8_t *p = buf + 3u + 6u * i;
++		unsigned id = p[2] >> 4, event = p[0] >> 6;
++		if (id >= LT_MAX)
++			break;
++		if (seen & (1u << id))
++			return EIO;
++		seen |= 1u << id;
++		if (event == 1u || event == 3u)
++			continue;
++		unsigned px = ((unsigned)(p[0] & 15u) << 8) | p[1];
++		unsigned py = ((unsigned)(p[2] & 15u) << 8) | p[3];
++		if (px >= LT_W)
++			px = LT_W - 1;
++		if (py >= LT_H)
++			py = LT_H - 1;
++		mask |= 1u << id;
++		x[id] = (int)px;
++		y[id] = (int)py;
++	}
++	lt_report(mask, x, y);
++	return 0;
++}
++
++/* Chip ID registers (FocalTech: 0xa3 id high, 0x9f id low, 0xa6 firmware, 0xa8 vendor). */
++static bool
++lt_probe(const char *when)
++{
++	uint8_t idh = 0, idl = 0, fwv = 0, ven = 0;
++	lt.probing = true;
++	int e1 = lt_read(0xa3, &idh, 1);
++	int e2 = e1 ? e1 : lt_read(0x9f, &idl, 1);
++	int e3 = e1 ? e1 : lt_read(0xa6, &fwv, 1);
++	int e4 = e1 ? e1 : lt_read(0xa8, &ven, 1);
++	lt.probing = false;
++	printf("SWEET TOUCH lmi: probe (%s) 0x38 err=%d/%d/%d/%d chip-id=%02x:%02x fw=%02x vendor=%02x rst io=%#x irq io=%#x vdd io=%#x\n",
++	    when, e1, e2, e3, e4, idh, idl, fwv, ven, touch_rd(lt.gpio, LT_GPIO_IO(LT_RST)),
++	    touch_rd(lt.gpio, LT_GPIO_IO(LT_IRQ)), touch_rd(lt.gpio, LT_GPIO_IO(LT_VDD)));
++	return !e1 && !e2 && !lt.dead;
++}
++
++/* Xiaomi focaltech power-on order: reset low, VDD (gpio 72), AVDD (ldoc1), reset high, 200 ms. */
++static bool
++lt_power_on(void)
++{
++	lt_gpio(LT_IRQ, 0, 3, 7, false, false);         /* IRQ input, pull-up, 16 mA (DT tp_active) */
++	lt_gpio(LT_RST, 0, 3, 7, true, false);          /* hold reset */
++	lt_gpio(LT_VDD, 0, 0, 0, true, true);           /* vdd-gpio on */
++	int e = sweet_rpmh_vreg_enable("ldoc1", 1800);
++	if (e) {
++		printf("SWEET TOUCH lmi: ldoc1 1.8 V vote failed %d\n", e);
++		return false;
++	}
++	lt.powered = true;
++	touch_wait_ms(10);
++	lt_gpio(LT_RST, 0, 3, 7, true, true);
++	touch_wait_ms(250);
++	return true;
++}
++
++static void
++lt_thread(void *arg, wait_result_t result)
++{
++	unsigned delay_s = 20, khz = 400, power = 1, poll_ms = 8;
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("lmi_touch_khz", &khz, sizeof(khz));
++	(void)PE_parse_boot_argn("lmi_touch_power", &power, sizeof(power));
++	(void)PE_parse_boot_argn("sweettouchpoll", &poll_ms, sizeof(poll_ms));
++	if (poll_ms == 0 || poll_ms > 100)
++		poll_ms = 8;
++	printf("SWEET TOUCH lmi: FocalTech @ i2c@a94000 addr 0x38, starting in %u s (power=%u, %u kHz)\n",
++	    delay_s, power, khz);
++	touch_wait_ms(delay_s * 1000u);
++
++	lt.gcc = ml_io_map(LT_GCC_PA, LT_GCC_SIZE);
++	lt.gpio = ml_io_map(LT_SOUTH_PA, LT_SOUTH_SIZE);
++	lt.se = ml_io_map(LT_SE_PA, 0x4000);
++	if (!lt.gcc || !lt.gpio || !lt.se) {
++		printf("SWEET TOUCH lmi: MMIO mapping failed\n");
++		goto out;
++	}
++	printf("SWEET TOUCH lmi: TLMM south: sda cfg=%#x scl cfg=%#x rst cfg=%#x io=%#x irq cfg=%#x io=%#x vdd cfg=%#x io=%#x\n",
++	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_SDA)), touch_rd(lt.gpio, LT_GPIO_CFG(LT_SCL)),
++	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_RST)), touch_rd(lt.gpio, LT_GPIO_IO(LT_RST)),
++	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_IRQ)), touch_rd(lt.gpio, LT_GPIO_IO(LT_IRQ)),
++	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_VDD)), touch_rd(lt.gpio, LT_GPIO_IO(LT_VDD)));
++	lt.clk_sel = lt_clocks();
++	if (lt.clk_sel < 0)
++		goto out;
++	lt_gpio(LT_SDA, 1, 0, 0, false, false);         /* qup13 SDA/SCL, 2 mA, no pull (DT) */
++	lt_gpio(LT_SCL, 1, 0, 0, false, false);
++	if (!lt_se_init(khz))
++		goto out;
++
++	bool ok = false;
++	if (power == 2) {
++		ok = lt_power_on() && lt_probe("after power-on");
++	} else {
++		ok = lt_probe("as left by the bootloader");
++		if (!ok && power == 1 && !lt.dead)
++			ok = lt_power_on() && lt_probe("after power-on");
++	}
++	if (!ok) {
++		printf("SWEET TOUCH lmi: no ACK from 0x38; touch off (try lmi_touch_khz=100 or lmi_touch_power=2)\n");
++		goto out;
++	}
++
++	uint32_t icfg = touch_rd(lt.gpio, LT_GPIO_ICFG(LT_IRQ));
++	touch_wr(lt.gpio, LT_GPIO_ICFG(LT_IRQ), (icfg & ~0xffu) | LT_INTR_FALLING_LATCHED);
++	touch_wr(lt.gpio, LT_GPIO_ISTS(LT_IRQ), 0);
++	printf("SWEET TOUCH lmi: report loop, gpio%u edge latch %#x -> %#x, every %u ms\n",
++	    LT_IRQ, icfg, touch_rd(lt.gpio, LT_GPIO_ICFG(LT_IRQ)), poll_ms);
++
++	unsigned looks = 0, edges = 0, reads = 0, idle = 0, dumps = 0;
++	while (!lt.dead) {
++		bool edge = (touch_rd(lt.gpio, LT_GPIO_ISTS(LT_IRQ)) & 1u) != 0;
++		if (edge) {
++			touch_wr(lt.gpio, LT_GPIO_ISTS(LT_IRQ), 0);
++			edges++;
++		}
++		bool low = !(touch_rd(lt.gpio, LT_GPIO_IO(LT_IRQ)) & 1u);
++		/* read on an edge, while the line is low, while a finger is down, and every 12 looks */
++		if (edge || low || lt.active || ++idle >= 12) {
++			idle = 0;
++			int err = lt_focaltech(dumps < 8 && (edge || low));
++			if (dumps < 8 && (edge || low))
++				dumps++;
++			if (err) {
++				if ((lt.errors++ % 100u) == 0)
++					printf("SWEET TOUCH lmi: report err=%d irq=%#x (%u errors)\n",
++					    err, lt.irq_status, lt.errors);
++				if (lt.errors == 10)
++					lt_report(0, lt.x, lt.y);
++			} else {
++				lt.errors = 0;
++				reads++;
++			}
++		}
++		if (++looks == 30000u / poll_ms)
++			printf("SWEET TOUCH lmi: first 30 s of reports: %u edges, %u good reads\n", edges, reads);
++		touch_wait_ms(lt.errors > 10 ? 1000 : sweet_display_dark ? 100 : poll_ms);
++	}
++	lt_report(0, lt.x, lt.y);
++out:
++	printf("SWEET TOUCH lmi: thread ends\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++lmi_touch_init(void)
++{
++	thread_t thread;
++	if (lt.started)
++		return;
++	lt.started = true;
++	kern_return_t kr = kernel_thread_start(lt_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "lmi touch");
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET TOUCH lmi: kernel_thread_start failed %d\n", kr);
++	}
++}
++
++/* ---------- public entry ---------- */
++void
++sweet_touch_init(void)
++{
++	int enabled = 1, lmi = 0;
++	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("lmi_touch", &lmi, sizeof(lmi));
++	if (enabled && lmi) {
++		lmi_touch_init();
++		return;
++	}
++	apollo_touch_init();
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -422,9 +422,15 @@
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+-	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+-	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
+-		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
++	/*
++	 * Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources.
++	 * sweet: PM6150L L11C, 2.95..3.4 V. lmi (xnu 0187): PM8150A L1 = ldoc1, the
++	 * FocalTech touch AVDD (lmi live DT avdd-supply, fixed 1.8 V), 1.8 V only.
++	 */
++	bool l11c = res && !strcmp(res, "ldoc11") && mv >= 2950 && mv <= 3400;
++	bool lmi_l1c = res && !strcmp(res, "ldoc1") && mv == 1800;
++	if (!l11c && !lmi_l1c) {
++		printf("SWEET RPMH: expected ldoc11 at 2950..3400 mV or ldoc1 at 1800 mV\n");
+ 		return EINVAL;
+ 	}
+ 	if (!rh_take()) {
