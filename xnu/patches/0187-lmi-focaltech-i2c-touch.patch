@@ -1,5 +1,6 @@
-lmi (Redmi K30 Pro / POCO F2 Pro): FocalTech touch over GENI I2C (QUP1 SE5 = se13 @ 0xa94000).
-Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
+lmi (Redmi K30 Pro / POCO F2 Pro): FocalTech touch on the se13 I2C pins (gpio36/37): GENI FIFO when allowed,
+else bit-banged GPIO I2C (lmi boot 0187: SE13 is GSI-only). Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default.
+sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
@@ -16,7 +17,7 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
  {
  	int enabled = 1;
  	thread_t thread;
-@@ -995,7 +995,585 @@
+@@ -995,7 +995,790 @@
  		thread_deallocate(thread);
  	} else {
  		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
@@ -43,6 +44,12 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 + * are the rails turned on (vdd gpio high, ldoc1 1.8 V vote) and the reset pulsed.
 + * lmi_touch_power=0 never touches the rails, =2 always does. The IC keeps its firmware
 + * in flash (DT lockdown-info-addr): nothing is downloaded. lmi_touch_khz=100|400|1000.
++ *
++ * Bus: lmi boot 0187 found SE13's FIFO interface disabled (GENI_IF_DISABLE_RO bit 0:
++ * Xiaomi loads it GSI-only), so by default the driver bit-bangs I2C on gpio36/37 as
++ * plain GPIOs (lmi_touch_bus=0 auto, 1 SE FIFO only, 2 GPIO only; lmi_touch_udelay=N us
++ * half period). Boot 0187 also found every touch pin as the bootloader leaves it: GPIO,
++ * pull-down, low (cfg 0x1, io 0) - reset held and VDD off, so the power-on path runs.
 + */
 +#define LT_SE_PA        0x00a94000u
 +#define LT_GCC_PA       0x00100000u
@@ -122,8 +129,9 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +
 +static struct {
 +	vm_offset_t se, gcc, gpio;
-+	bool started, dead, probing, powered;
++	bool started, dead, probing, powered, bitbang;
 +	int clk_sel;
++	unsigned half_us;                  /* bit-banged I2C: half a clock period */
 +	uint32_t irq_status, irq_last, active;
 +	unsigned sent, got, errors;
 +	int x[LT_MAX], y[LT_MAX];
@@ -209,7 +217,7 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +		lt.dead = true;
 +		printf("SWEET TOUCH lmi: abort failed status=%#x irq=%#x; stopping\n",
 +		    touch_rd(lt.se, LT_SE_STATUS), touch_rd(lt.se, LT_SE_IRQ));
-+	}
+ 	}
 +	for (unsigned i = 0; i < 64 && (touch_rd(lt.se, LT_SE_RX_COUNT) & 0x1ffffffu); ++i)
 +		(void)touch_rd(lt.se, LT_SE_RX);
 +	touch_wr(lt.se, LT_SE_IRQ_CLR, 0xffffffffu);
@@ -217,8 +225,8 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +		lt.dead = true;
 +		printf("SWEET TOUCH lmi: TX FIFO not empty after abort; stopping\n");
 +	}
-+}
-+
+ }
+ 
 +static uint32_t
 +lt_irq(void)
 +{
@@ -307,10 +315,175 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +	return err;
 +}
 +
++/*
++ * ---- bit-banged I2C on gpio36 (SDA) / gpio37 (SCL) ----
++ * Used when SE13's FIFO interface is disabled (boot 0187). Open drain by hand: the output
++ * latch stays 0 and a line is pulled low by enabling the output, released by disabling it
++ * (the bus pull-ups, plus the pin's own pull-up, take it high). Clock stretching is honoured.
++ * Standard mode timing with lmi_touch_udelay (half period, default 5 us = ~100 kHz).
++ */
++#define LT_CFG_OE       0x200u
++
++static void
++lt_line(unsigned pin, bool high)
++{
++	uint32_t cfg = touch_rd(lt.gpio, LT_GPIO_CFG(pin));
++	touch_wr(lt.gpio, LT_GPIO_CFG(pin), high ? (cfg & ~LT_CFG_OE) : (cfg | LT_CFG_OE));
++}
++
++static bool
++lt_level(unsigned pin)
++{
++	return (touch_rd(lt.gpio, LT_GPIO_IO(pin)) & 1u) != 0;
++}
++
++static void
++lt_half(void)
++{
++	delay((int)lt.half_us);
++}
++
++/* Release SCL and wait (at most 2 ms) for a stretching slave to let it go. */
++static bool
++lt_scl_high(void)
++{
++	lt_line(LT_SCL, true);
++	for (unsigned i = 0; i < 2000; ++i) {
++		if (lt_level(LT_SCL))
++			return true;
++		delay(1);
++	}
++	return false;
++}
++
++static void
++lt_bb_setup(void)
++{
++	/* GPIO function, pull-up, 2 mA, output latch 0, output off (= released) */
++	for (unsigned pin = LT_SDA; pin <= LT_SCL; ++pin) {
++		touch_wr(lt.gpio, LT_GPIO_IO(pin), touch_rd(lt.gpio, LT_GPIO_IO(pin)) & ~2u);
++		uint32_t cfg = touch_rd(lt.gpio, LT_GPIO_CFG(pin)) & ~0x3ffu;
++		touch_wr(lt.gpio, LT_GPIO_CFG(pin), cfg | 3u);
++	}
++}
++
++static int
++lt_bb_start(void)
++{
++	lt_line(LT_SDA, true);
++	if (!lt_scl_high())
++		return EBUSY;
++	lt_half();
++	if (!lt_level(LT_SDA))
++		return EBUSY;
++	lt_line(LT_SDA, false);
++	lt_half();
++	lt_line(LT_SCL, false);
++	lt_half();
++	return 0;
++}
++
++static void
++lt_bb_stop(void)
++{
++	lt_line(LT_SDA, false);
++	lt_half();
++	(void)lt_scl_high();
++	lt_half();
++	lt_line(LT_SDA, true);
++	lt_half();
++}
++
++/* Nine clocks with SDA released, then a STOP: frees a slave stuck mid-byte. */
++static void
++lt_bb_recover(void)
++{
++	lt_line(LT_SDA, true);
++	for (unsigned i = 0; i < 9 && !lt_level(LT_SDA); ++i) {
++		lt_line(LT_SCL, false);
++		lt_half();
++		(void)lt_scl_high();
++		lt_half();
++	}
++	lt_bb_stop();
++}
++
++/* One byte out, MSB first; returns 0 on ACK, ENXIO on NACK, ETIMEDOUT on a held clock. */
++static int
++lt_bb_write(uint8_t b)
++{
++	for (int i = 7; i >= 0; --i) {
++		lt_line(LT_SDA, (b >> i) & 1u);
++		lt_half();
++		if (!lt_scl_high())
++			return ETIMEDOUT;
++		lt_half();
++		lt_line(LT_SCL, false);
++	}
++	lt_line(LT_SDA, true);
++	lt_half();
++	if (!lt_scl_high())
++		return ETIMEDOUT;
++	bool nack = lt_level(LT_SDA);
++	lt_half();
++	lt_line(LT_SCL, false);
++	return nack ? ENXIO : 0;
++}
++
++static int
++lt_bb_readb(uint8_t *out, bool ack)
++{
++	uint8_t b = 0;
++	lt_line(LT_SDA, true);
++	for (int i = 7; i >= 0; --i) {
++		lt_half();
++		if (!lt_scl_high())
++			return ETIMEDOUT;
++		if (lt_level(LT_SDA))
++			b |= (uint8_t)(1u << i);
++		lt_half();
++		lt_line(LT_SCL, false);
++	}
++	lt_line(LT_SDA, !ack);
++	lt_half();
++	if (!lt_scl_high())
++		return ETIMEDOUT;
++	lt_half();
++	lt_line(LT_SCL, false);
++	lt_line(LT_SDA, true);
++	*out = b;
++	return 0;
++}
++
++static int
++lt_bb_read(uint8_t reg, uint8_t *buf, unsigned len)
++{
++	int err = lt_bb_start();
++	if (!err)
++		err = lt_bb_write((uint8_t)(LT_ADDR << 1));
++	if (!err)
++		err = lt_bb_write(reg);
++	if (!err)
++		err = lt_bb_start();                     /* repeated START */
++	if (!err)
++		err = lt_bb_write((uint8_t)((LT_ADDR << 1) | 1u));
++	for (unsigned i = 0; !err && i < len; ++i)
++		err = lt_bb_readb(&buf[i], i + 1 < len);
++	lt_bb_stop();
++	if (err == ETIMEDOUT || err == EBUSY)
++		lt_bb_recover();
++	if (lt.probing)
++		printf("SWEET TOUCH lmi: gpio-i2c read reg=%#x len=%u err=%d sda=%d scl=%d\n",
++		    reg, len, err, lt_level(LT_SDA), lt_level(LT_SCL));
++	return err;
++}
++
 +/* Register pointer write with STOP_STRETCH, then a repeated-START read. */
 +static int
 +lt_read(uint8_t reg, uint8_t *buf, unsigned len)
 +{
++	if (lt.bitbang)
++		return lt_bb_read(reg, buf, len);
 +	int err = lt_msg(LT_ADDR, &reg, 1, NULL, 0, true);
 +	if (err)
 +		return err;
@@ -328,13 +501,23 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +		div = 1; hi = 3; lo = 9; cyc = 18;
 +	} else {
 +		khz = 400;
- 	}
++	}
 +	uint32_t fw = touch_rd(lt.se, LT_SE_FW);
 +	uint32_t tx = touch_rd(lt.se, LT_SE_HW_TX), rx = touch_rd(lt.se, LT_SE_HW_RX);
 +	printf("SWEET TOUCH lmi: se13 fw=%#x proto=%u (3=I2C) status=%#x tx=%#x rx=%#x ios=%#x m-clk=%#x clk-sel=%#x\n",
 +	    fw, (fw >> 8) & 0xffu, touch_rd(lt.se, LT_SE_STATUS), tx, rx,
 +	    touch_rd(lt.se, LT_SE_IOS), touch_rd(lt.se, LT_SE_MCLK), touch_rd(lt.se, LT_SE_CLK_SEL));
-+	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(lt.se, LT_SE_FW_LOAD) & 1u) ||
++	/*
++	 * 0x64 is GENI_IF_DISABLE_RO: bit 0 FIFO_IF_DISABLE. lmi boot 0187: set on SE13 (Xiaomi
++	 * loads it GSI-only; the DT gives it GPI dmas), so the FIFO engine cannot be used and
++	 * Linux takes GPI DMA. Here the caller falls back to bit-banged I2C on the same pins.
++	 */
++	if (touch_rd(lt.se, LT_SE_FW_LOAD) & 1u) {
++		printf("SWEET TOUCH lmi: SE13 FIFO interface disabled (GSI-only firmware, IF_DISABLE=%#x)\n",
++		    touch_rd(lt.se, LT_SE_FW_LOAD));
++		return false;
++	}
++	if (((fw >> 8) & 0xffu) != 3u ||
 +	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
 +	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
 +		printf("SWEET TOUCH lmi: need firmware-loaded I2C on SE13 with 32-bit FIFOs; stopping\n");
@@ -378,8 +561,8 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +	}
 +	printf("SWEET TOUCH lmi: I2C %u kHz (div %u, scl %#x)\n", khz, div, touch_rd(lt.se, LT_SE_SCL));
 +	return true;
- }
- 
++}
++
 +static void
 +lt_report(uint32_t mask, const int *x, const int *y)
 +{
@@ -408,7 +591,17 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +	uint8_t buf[63];
 +	int x[LT_MAX] = {0}, y[LT_MAX] = {0};
 +	uint32_t mask = 0, seen = 0;
-+	int err = lt_read(0, buf, sizeof(buf));
++	int err;
++	memset(buf, 0xff, sizeof(buf));
++	if (lt.bitbang) {
++		/* header first, then only the points it announces: far fewer slow bits */
++		err = lt_read(0, buf, 3);
++		unsigned want = buf[2] & 15u;
++		if (!err && want && want <= LT_MAX)
++			err = lt_read(3, buf + 3, 6u * want);
++	} else {
++		err = lt_read(0, buf, sizeof(buf));
++	}
 +	if (err)
 +		return err;
 +	if (dump) {
@@ -508,13 +701,26 @@ Boot-arg lmi_touch=1 selects it; apollo NT36675 stays the default. sweet_rpmh: a
 +	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_RST)), touch_rd(lt.gpio, LT_GPIO_IO(LT_RST)),
 +	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_IRQ)), touch_rd(lt.gpio, LT_GPIO_IO(LT_IRQ)),
 +	    touch_rd(lt.gpio, LT_GPIO_CFG(LT_VDD)), touch_rd(lt.gpio, LT_GPIO_IO(LT_VDD)));
-+	lt.clk_sel = lt_clocks();
-+	if (lt.clk_sel < 0)
-+		goto out;
-+	lt_gpio(LT_SDA, 1, 0, 0, false, false);         /* qup13 SDA/SCL, 2 mA, no pull (DT) */
-+	lt_gpio(LT_SCL, 1, 0, 0, false, false);
-+	if (!lt_se_init(khz))
-+		goto out;
++	unsigned bus = 0;                       /* 0 auto, 1 SE FIFO only, 2 GPIO bit-bang only */
++	lt.half_us = 5;
++	(void)PE_parse_boot_argn("lmi_touch_bus", &bus, sizeof(bus));
++	(void)PE_parse_boot_argn("lmi_touch_udelay", &lt.half_us, sizeof(lt.half_us));
++	if (lt.half_us == 0 || lt.half_us > 50)
++		lt.half_us = 5;
++	if (bus != 2) {
++		lt_gpio(LT_SDA, 1, 0, 0, false, false); /* qup13 SDA/SCL, 2 mA, no pull (DT) */
++		lt_gpio(LT_SCL, 1, 0, 0, false, false);
++	}
++	if (bus != 2)
++		lt.clk_sel = lt_clocks();
++	if (bus == 2 || lt.clk_sel < 0 || !lt_se_init(khz)) {
++		if (bus == 1)
++			goto out;
++		lt.bitbang = true;
++		lt_bb_setup();
++		printf("SWEET TOUCH lmi: using bit-banged I2C on gpio%u/gpio%u, half period %u us; sda=%d scl=%d\n",
++		    LT_SDA, LT_SCL, lt.half_us, lt_level(LT_SDA), lt_level(LT_SCL));
++	}
 +
 +	bool ok = false;
 +	if (power == 2) {
