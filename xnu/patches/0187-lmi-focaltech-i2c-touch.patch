@@ -17,7 +17,7 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
  {
  	int enabled = 1;
  	thread_t thread;
-@@ -995,7 +995,905 @@
+@@ -995,7 +995,907 @@
  		thread_deallocate(thread);
  	} else {
  		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
@@ -790,19 +790,21 @@ sweet_rpmh: also accept ldoc1 at 1.8 V (lmi touch AVDD).
 +	/*
 +	 * boot 0187c: while a finger slid, the report changed only every 100-200 ms and gpio39 stayed
 +	 * quiet, as if the chip were scanning in its slow monitor mode. Knobs to find out (cmdline only):
-+	 *   lmi_touch_read=N    read 3 + 6N bytes from register 0 in one go (default 2; 0 = header, then points)
++	 *   lmi_touch_read=N    read 3 + 6N bytes from register 0 in one go (default 10, the whole frame:
++	 *                       boot 0187d-r10 showed that a shorter read leaves the chip on its old
++	 *                       frame; 0 = header, then points)
 +	 *   lmi_touch_active=1  write 0 to 0x86 (FocalTech ID_G_CTRL: no auto switch to monitor mode)
 +	 *   lmi_touch_rate=R    write R to 0x88 (ID_G_PERIODACTIVE, report rate; 0 = leave)
 +	 */
 +	unsigned lift_ms = 200, dump_max = 400, keep_active = 0, rate = 0;
-+	lt.read_pts = 2;
++	lt.read_pts = LT_MAX;
 +	(void)PE_parse_boot_argn("lmi_touch_lift_ms", &lift_ms, sizeof(lift_ms));
 +	(void)PE_parse_boot_argn("lmi_touch_dumps", &dump_max, sizeof(dump_max));
 +	(void)PE_parse_boot_argn("lmi_touch_read", &lt.read_pts, sizeof(lt.read_pts));
 +	(void)PE_parse_boot_argn("lmi_touch_active", &keep_active, sizeof(keep_active));
 +	(void)PE_parse_boot_argn("lmi_touch_rate", &rate, sizeof(rate));
 +	if (lt.read_pts > LT_MAX)
-+		lt.read_pts = 2;
++		lt.read_pts = LT_MAX;
 +	static const uint8_t regs[] = { 0x86, 0x87, 0x88, 0x89, 0xa5, 0x8b, 0xa7 };
 +	for (int pass = 0; pass < 2 && lt.bitbang; ++pass) {
 +		printf("SWEET TOUCH lmi: regs %s:", pass ? "after" : "before");
