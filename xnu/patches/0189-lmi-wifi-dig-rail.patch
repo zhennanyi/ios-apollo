@@ -1,0 +1,40 @@
+lmi (Redmi K30 Pro / POCO F2 Pro) Wi-Fi: the QCA6390's vdd-wlan-dig is kona's PM8009 S2 (smpf2, 950 mV), not
+apollo's PM8150 S6. Boot-arg lmi_wifi=1 adds that RPMh vote to sweet_rpmh_wifi_power(); everything else
+(PCIe0, PERST 79 / CLKREQ 80 / WAKE 81, wlan-en 20, the other rails) is the same on both phones.
+
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -473,8 +473,20 @@
+ 		{ "smpc8", 1350 },      /* PM8150A S8: WLAN RFA2 */
+ 		{ "ldoa9", 1200 },      /* PM8150 L9: PCIe vreg-1p8, DT asks 1.2 V */
+ 		{ "ldoa5", 880 },       /* PM8150 L5: PCIe vreg-0p9 */
++		/*
++		 * (xnu 0189) lmi: kona's own vdd-wlan-dig, PM8009 S2 (lmi live DT cnss-qca6390: vdd-wlan-dig-supply
++		 * = pm8009_s2 "smpf2", 950-952 mV; qcom,cmd_db_name "smpf2"); apollo overrides it to S6 above.
++		 * Only with boot-arg lmi_wifi=1 (the last entry: left out otherwise).
++		 */
++		{ "smpf2", 950 },       /* PM8009 S2: WLAN digital on lmi */
+ 	};
+ 	uint32_t addresses[sizeof(rails) / sizeof(rails[0])];
++	unsigned count = sizeof(rails) / sizeof(rails[0]);
++	int lmi = 0;
++	(void)PE_parse_boot_argn("lmi_wifi", &lmi, sizeof(lmi));
++	if (!lmi) {
++		count--;
++	}
+ 	if (!rh_take()) {
+ 		return EBUSY;
+ 	}
+@@ -485,10 +497,10 @@
+ 	}
+ 	error = rh_map();
+ 	/* Every resource is found before the first vote is sent. */
+-	for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); ++i) {
++	for (unsigned i = 0; !error && i < count; ++i) {
+ 		error = rh_lookup(rails[i].resource, &addresses[i]);
+ 	}
+-	for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); ++i) {
++	for (unsigned i = 0; !error && i < count; ++i) {
+ 		printf("SWEET RPMH: Wi-Fi/PCIe %s at least %u mV\n", rails[i].resource, rails[i].mv);
+ 		error = rh_send(addresses[i], rails[i].mv, false);
+ 	}
