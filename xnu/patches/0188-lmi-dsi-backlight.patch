@@ -1,0 +1,318 @@
+lmi (Redmi K30 Pro / POCO F2 Pro): the panel is a command-mode AMOLED dimmed by DCS 0x51 (device tree: bl_ctrl_dcs, levels 2 to
+0x7ff, big-endian), not by a WLED. Boot-arg lmi_backlight=1 sends the level through DSI0's command DMA (polled), instead of the
+PM8150L WLED writes; the fades, iOS's brightness slider (0154) and the display's power (0151) use it unchanged.
+lmi_backlight=2 only reads and logs DSI0. Extras: lmi_backlight_start, _max, _hs=1 (high-speed command), _test=S.
+
+--- a/bsd/dev/sweet_backlight.c
++++ b/bsd/dev/sweet_backlight.c
+@@ -6,6 +6,10 @@
+  * arbiter's lock is this file's own (the other SPMI users of this tree read through other channels).
+  * (xnu 0154) iOS's brightness slider: apollo_backlight_brightness() from SweetFramebuffer.cpp's AppleARMBacklight
+  * (CoreBrightness's 0..255 and fade period), on the same fade thread as the display's power.
++ * (xnu 0188) lmi (Redmi K30 Pro / POCO F2 Pro): the panel is a command-mode AMOLED (qcom,mdss-dsi-bl-pmic-control-type
++ * "bl_ctrl_dcs", levels 2 to 0x7ff, big-endian), so there is no WLED: boot-arg lmi_backlight=1 sends the level to the panel
++ * as DCS 0x51 through DSI0's command DMA, in place of the WLED writes (the fades, the slider and the display's power are
++ * the same code). lmi_backlight=2: only reads and logs the DSI registers. See "lmi: the panel's own dimming" below.
+  */
+ #pragma clang diagnostic ignored "-Weverything"
+ /*
+@@ -25,11 +29,15 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
++#include <arm/caches_internal.h>        /* (0188) flush_dcache64 */
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void thread_set_thread_name(thread_t thread, const char *name);          /* (0157) */
+@@ -263,12 +271,145 @@
+ 	say("%s\n", line);
+ }
+ 
++/* ---- lmi: the panel's own dimming (xnu 0188) ---------------------------------------------------------- */
++
++/*
++ * The K30 Pro's panel (xiaomi j11 38 08 0a fhd, the device tree's mdss_dsi_j11_38_08_0a_fhd_cmd) takes its brightness as the
++ * DCS command 0x51 with two bytes, big-endian, 2 to 0x7ff (qcom,mdss-dsi-bl-min-level / -max-level, "bl_ctrl_dcs" and
++ * mi,mdss-dsi-bl-dcs-big-endian-type); the firmware's on-command has already sent 0x53 0x20 (brightness control on) and
++ * 0x51 0x00 0x00. DSI0 (ae94000, a 6G host: Linux's msm dsi_host.c puts every register 4 above dsi.xml's offsets) sends a
++ * command by DMA: the packet in memory in MSM's format, its address in DMA_BASE, its length in DMA_LEN, 1 in TRIG_DMA, and
++ * the done bit of INTR_CTRL (polled: nothing here takes the interrupt). The firmware keeps the panel refreshed (INTF1 sends
++ * 30 frames in 500 ms), so the transfer waits for the frame to end (TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME).
++ * The panel's level cannot be read back: `level` is what was last sent, dsi_start (lmi_backlight_start, default 0x218, the
++ * device tree's qcom,mdss-brightness-init-level) before the first.
++ */
++#define DSI0_PHYS               0x0ae94000UL
++#define DSI0_SIZE               0x400UL
++#define DSI_HW_VERSION          0x000
++#define DSI_CTRL                0x004           /* bit 0: enable, bit 1: video mode, bit 2: command mode */
++#define DSI_STATUS0             0x008           /* bit 0: command engine busy, 1: DMA busy, 2: MDP busy */
++#define DSI_CMD_DMA_CTRL        0x03c           /* bit 31: broadcast, 28: from frame buffer, 26: low power */
++#define DSI_DMA_BASE            0x048
++#define DSI_DMA_LEN             0x04c
++#define DSI_ACK_ERR_STATUS      0x068
++#define DSI_TRIG_CTRL           0x084           /* [2:0]: DMA trigger (4: software), [6:4]: MDP trigger, 12: block DMA within frame */
++#define DSI_TRIG_DMA            0x090
++#define DSI_INTR_CTRL           0x110           /* bit 0: DMA done (write 1 to clear), 1: its mask, 24: error */
++#define DSI_CLK_CTRL            0x11c
++#define DSI_LANE_STATUS         0x0a8
++#define DSI_TRIG_DMA_MASK       0x7u
++#define DSI_TRIG_SW             0x4u
++#define DSI_TRIG_BLOCK_IN_FRAME (1u << 12)
++#define DSI_DMA_FROM_FB         (1u << 28)
++#define DSI_DMA_LOW_POWER       (1u << 26)
++#define DSI_IRQ_DMA_DONE        (1u << 0)
++#define DSI_IRQ_DMA_MASK        (1u << 1)
++#define DSI_IRQ_ERROR           (1u << 24)
++#define DSI_PANEL_MIN           2u              /* qcom,mdss-dsi-bl-min-level */
++#define DSI_PANEL_MAX           0x7ffu          /* qcom,mdss-dsi-bl-max-level */
++#define DSI_PANEL_INIT          0x218u          /* qcom,mdss-brightness-init-level */
++#define DSI_DONE_US             100000          /* a command's time to finish */
++#define DSI_DEAD_AFTER          3               /* failures in a row after which the panel is left alone */
++#define DSI_PACKET_PHYS         0x9e2ff000UL    /* the last page of cont_splash_region (0x9c000000 + 0x2300000) */
++
++static bool dsi_mode;                   /* the brightness goes to the panel over DSI */
++static bool dsi_dead;                   /* ... and that failed too often */
++static vm_offset_t dsi;                 /* DSI0's registers */
++static vm_offset_t dsi_buf;             /* the packet's page */
++static uint32_t dsi_pa;                 /* ... and where the DSI engine finds it (below 4 GB) */
++static uint32_t dsi_sent, dsi_bad, dsi_bad_row, dsi_logged;
++
++static void
++dsi_dump(const char *why)
++{
++	say("lmi backlight: DSI0 %s: version %#x ctrl %#x status0 %#x dma_ctrl %#x trig_ctrl %#x intr %#x clk %#x lanes %#x ack_err %#x\n", why,
++	    rd(dsi + DSI_HW_VERSION), rd(dsi + DSI_CTRL), rd(dsi + DSI_STATUS0), rd(dsi + DSI_CMD_DMA_CTRL), rd(dsi + DSI_TRIG_CTRL),
++	    rd(dsi + DSI_INTR_CTRL), rd(dsi + DSI_CLK_CTRL), rd(dsi + DSI_LANE_STATUS), rd(dsi + DSI_ACK_ERR_STATUS));
++}
++
++/* one DCS long write, 0x51 and the level, through the command DMA (in the lock of the callers); true: the engine says done */
++static bool
++dsi_send_level(uint32_t value)
++{
++	uint32_t mask, intr = 0, us;
++	bool done = false;
++
++	/*
++	 * MSM's format, little-endian words: word count (low, high), the data type (0x39 DCS long write, channel 0), then
++	 * 0x80 last | 0x40 long; the payload 0x51, level high, level low, padded with 0xff. The page is device memory (no cache).
++	 */
++	wr(dsi_buf + 0, 0xc0390003u);
++	wr(dsi_buf + 4, 0xff000051u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8);
++	for (us = 0; us < DSI_DONE_US && (rd(dsi + DSI_STATUS0) & 2) != 0; us += 20) {
++		delay(20);
++	}
++	mask = rd(dsi + DSI_INTR_CTRL) & DSI_IRQ_DMA_MASK;
++	wr(dsi + DSI_INTR_CTRL, DSI_IRQ_DMA_DONE | DSI_IRQ_DMA_MASK);   /* clear a done of before; the status shows with the mask on */
++	wr(dsi + DSI_DMA_BASE, dsi_pa);
++	wr(dsi + DSI_DMA_LEN, 8);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr(dsi + DSI_TRIG_DMA, 1);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (us = 0; us < DSI_DONE_US; us += 20) {
++		intr = rd(dsi + DSI_INTR_CTRL);
++		if ((intr & DSI_IRQ_DMA_DONE) != 0) {
++			done = true;
++			break;
++		}
++		delay(20);
++	}
++	wr(dsi + DSI_INTR_CTRL, DSI_IRQ_DMA_DONE | mask);
++	if (!done || (intr & DSI_IRQ_ERROR) != 0) {
++		if (dsi_logged < 12) {
++			dsi_logged++;
++			say("lmi backlight: DSI0 command for %#x: %s after %u us (intr %#x)\n", value, done ? "done, with an error flag" : "NOT DONE", us, intr);
++			dsi_dump("after");
++		}
++	}
++	return done;
++}
++
++/* the panel's level now (0: dark); false: not sent */
++static bool
++dsi_write_level(uint32_t brightness)
++{
++	if (dsi_dead) {
++		return false;
++	}
++	if (brightness > maximum) {
++		brightness = maximum;
++	}
++	if (brightness != 0 && brightness < DSI_PANEL_MIN) {
++		brightness = DSI_PANEL_MIN;
++	}
++	if (!dsi_send_level(brightness)) {
++		dsi_bad++;
++		if (++dsi_bad_row >= DSI_DEAD_AFTER) {
++			dsi_dead = true;
++			say("lmi backlight: %u commands in a row not done: the panel is left alone from here\n", dsi_bad_row);
++		}
++		return false;
++	}
++	dsi_bad_row = 0;
++	if (dsi_sent++ < 3) {
++		say("lmi backlight: DSI0 sent level %#x (done)\n", brightness);
++	}
++	level = brightness;
++	lit = brightness != 0;
++	return true;
++}
++
+ /* the brightness register as the hardware has it */
+ static bool
+ read_level(uint32_t *value)
+ {
+ 	uint8_t bytes[2];
+ 
++	if (dsi_mode) {
++		*value = level;
++		return true;
++	}
+ 	if (spmi_read(&sink, WLED5_SINK_BRIGHT(module), bytes, 2) != NULL) {
+ 		return false;
+ 	}
+@@ -284,6 +425,9 @@
+ 	const char *problem;
+ 	uint32_t low = maximum * WLED5_LOW_LIMIT_PERMILLE / 1000;
+ 
++	if (dsi_mode) {
++		return dsi_write_level(brightness);     /* (0188) lmi */
++	}
+ 	if (brightness > maximum) {
+ 		brightness = maximum;
+ 	}
+@@ -526,17 +670,126 @@
+ 	apollo_backlight_fade(on, false);
+ }
+ 
++/* ---- lmi: start (xnu 0188) -------------------------------------------------------------------------- */
++
++static uint32_t lmi_test_delay;         /* lmi_backlight_test=S: S seconds after the start, the light goes through some levels */
++
++static void
++lmi_sleep_ms(uint32_t ms)
++{
++	static int event;
++
++	assert_wait_timeout((event_t)&event, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* a check that does not need iOS's slider: the same entry the slider has (0..255 and a fade), then back to the middle */
++static void
++lmi_test_thread(__unused void *arg, __unused wait_result_t result)
++{
++	static const uint32_t values[] = { 255, 20, 255, 64, 255, 6, 128 };
++
++	lmi_sleep_ms(lmi_test_delay * 1000);
++	for (uint32_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
++		apollo_backlight_brightness(values[i], 400);
++		lmi_sleep_ms(2500);
++		say("lmi backlight: test: asked for %u of 255: level %u of %u, %u sent, %u not done\n", values[i], level, maximum, dsi_sent, dsi_bad);
++	}
++	thread_terminate_self();
++}
++
++static void
++lmi_backlight_init(uint32_t mode)
++{
++	uint32_t start = DSI_PANEL_INIT, top = DSI_PANEL_MAX, hs = 0, ctrl, trig, dma;
++	thread_t thread;
++
++	PE_parse_boot_argn("apollo_backlight_fade_ms", &fade_ms, sizeof(fade_ms));
++	if (fade_ms > 2000) {
++		fade_ms = 2000;
++	}
++	PE_parse_boot_argn("lmi_backlight_start", &start, sizeof(start));
++	PE_parse_boot_argn("lmi_backlight_max", &top, sizeof(top));
++	PE_parse_boot_argn("lmi_backlight_hs", &hs, sizeof(hs));
++	PE_parse_boot_argn("lmi_backlight_test", &lmi_test_delay, sizeof(lmi_test_delay));
++	maximum = (top > DSI_PANEL_MIN && top <= DSI_PANEL_MAX) ? top : DSI_PANEL_MAX;
++	if (start > maximum || start < DSI_PANEL_MIN) {
++		start = DSI_PANEL_INIT;
++	}
++	dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
++	if (dsi == 0) {
++		say("lmi backlight: DSI0 is not mapped: left alone\n");
++		return;
++	}
++	dsi_dump("as the firmware left it");
++	ctrl = rd(dsi + DSI_CTRL);
++	if (rd(dsi + DSI_HW_VERSION) == 0 || rd(dsi + DSI_HW_VERSION) == 0xffffffff || (ctrl & 5) != 5) {
++		say("lmi backlight: DSI0 is not a host with the command mode on: left alone\n");
++		return;
++	}
++	if (mode == 2) {
++		say("lmi backlight: lmi_backlight=2: looked, nothing written\n");
++		return;
++	}
++	/*
++	 * The packet's page: the last of the display's own reservation (cont_splash_region 0x9c000000, 0x2300000 bytes; the three
++	 * frames of sweet_display.c end at 0x9dde8000). The kernel's memory starts at 4 GB (mkadt.py --highmem), where DMA_BASE
++	 * (32 bits) cannot reach, and the display engine already fetches this reservation by its physical address.
++	 */
++	dsi_pa = DSI_PACKET_PHYS;
++	dsi_buf = ml_io_map(DSI_PACKET_PHYS, PAGE_SIZE);
++	if (dsi_buf == 0) {
++		say("lmi backlight: the packet's page is not mapped: left alone\n");
++		return;
++	}
++
++	/* the command DMA by software trigger, held back while the MDP sends a frame; lower-power unless lmi_backlight_hs=1 */
++	trig = rd(dsi + DSI_TRIG_CTRL);
++	if ((trig & DSI_TRIG_DMA_MASK) != DSI_TRIG_SW || (trig & DSI_TRIG_BLOCK_IN_FRAME) == 0) {
++		wr(dsi + DSI_TRIG_CTRL, (trig & ~DSI_TRIG_DMA_MASK) | DSI_TRIG_SW | DSI_TRIG_BLOCK_IN_FRAME);
++	}
++	dma = rd(dsi + DSI_CMD_DMA_CTRL);
++	dma = (dma | DSI_DMA_FROM_FB) & ~(1u << 31);
++	dma = hs ? (dma & ~DSI_DMA_LOW_POWER) : (dma | DSI_DMA_LOW_POWER);
++	wr(dsi + DSI_CMD_DMA_CTRL, dma);
++	dsi_dump("set up");
++
++	level = on_level = start;
++	lit = true;
++	dsi_mode = true;
++	if (kernel_thread_start(fade_thread, NULL, &thread) != KERN_SUCCESS) {
++		dsi_mode = false;
++		say("lmi backlight: no thread for the fade: left alone\n");
++		return;
++	}
++	thread_set_thread_name(thread, "sweet backlight fade");
++	thread_deallocate(thread);
++	ready = true;
++	say("lmi backlight: the panel's light goes over DSI0 as DCS 0x51 (%s): level %u of %u assumed now, DMA page at %#x\n",
++	    hs ? "high speed" : "low power", level, maximum, dsi_pa);
++	if (lmi_test_delay != 0 && kernel_thread_start(lmi_test_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "sweet backlight test");
++		thread_deallocate(thread);
++		say("lmi backlight: the test goes through some levels %u s after the start\n", lmi_test_delay);
++	}
++}
++
+ /* ---- start ------------------------------------------------------------------------------------------- */
+ 
+ void
+ apollo_backlight_init(void)
+ {
+-	uint32_t percent = 0, channels;
++	uint32_t percent = 0, channels, lmi = 0;
+ 	uint8_t id[2], enable, source;
+ 	uint32_t now = 0;
+ 	const char *problem;
+ 	thread_t thread;
+ 
++	/* (0188) lmi: the panel dims itself over DSI; the WLED is not there */
++	if (PE_parse_boot_argn("lmi_backlight", &lmi, sizeof(lmi)) && lmi != 0) {
++		lmi_backlight_init(lmi);
++		return;
++	}
+ 	/* apollo: on unless apollo_backlight=0; P (1 to 100) sets the brightness, without it the firmware's stays */
+ 	if (PE_parse_boot_argn("apollo_backlight", &percent, sizeof(percent)) && percent == 0) {
+ 		say("apollo backlight: apollo_backlight=0: left alone\n");
